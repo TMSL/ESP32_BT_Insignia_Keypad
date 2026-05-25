@@ -37,6 +37,7 @@ static bool paired_device_found = false;
 // Basic HID Keyboard Scancode Map for Numeric Keypad
 static const char* decode_keypad_code(uint8_t code) {
     switch(code) {
+        case 0x53: return "NUM LOCK";
         case 0x54: return "/";
         case 0x55: return "*";
         case 0x56: return "-";
@@ -53,8 +54,11 @@ static const char* decode_keypad_code(uint8_t code) {
         case 0x61: return "9";
         case 0x62: return "0";
         case 0x63: return ".";
+        case 0x2E: return "=";
         case 0x2B: return "TAB";
         case 0x2A: return "BACKSPACE";
+        case 0x29: return "ESC";
+        case 0x92: return "CALCULATOR";
         default:   return NULL;
     }
 }
@@ -139,7 +143,6 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
             esp_ble_gap_cb_param_t *scan_result = (esp_ble_gap_cb_param_t *)param;
             if (scan_result->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_RES_EVT) {
                 
-                // AUTO-RECONNECT: Query local secure storage database cache for pre-bonded MAC addresses
                 int dev_num = esp_ble_get_bond_device_num();
                 if (dev_num > 0) {
                     esp_ble_bond_dev_t *dev_list = (esp_ble_bond_dev_t *)malloc(sizeof(esp_ble_bond_dev_t) * dev_num);
@@ -147,10 +150,12 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
                         if (esp_ble_get_bond_device_list(&dev_num, dev_list) == ESP_OK) {
                             for (int i = 0; i < dev_num; i++) {
                                 if (memcmp(scan_result->scan_rst.bda, dev_list[i].bd_addr, ESP_BD_ADDR_LEN) == 0) {
-                                    ESP_LOGW(TAG, "Recognized bonded keypad via MAC address! Reconnecting instantly...");
+                                    ESP_LOGW(TAG, "Recognized bonded keypad via MAC address! Reconnecting...");
                                     memcpy(target_bda, scan_result->scan_rst.bda, ESP_BD_ADDR_LEN);
                                     target_addr_type = scan_result->scan_rst.ble_addr_type;
                                     paired_device_found = true;
+                                    
+                                    // CRITICAL FIX 1: Stop the active scan first
                                     esp_ble_gap_stop_scanning();
                                     free(dev_list);
                                     break;
@@ -161,7 +166,7 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
                     }
                 }
 
-                // Fallback: If no existing NVS encryption bond exists, parse complete name strings
+                // Fallback layout name verification for initial pair setups
                 if (!paired_device_found) {
                     uint8_t *adv_name = NULL;
                     uint8_t adv_name_len = 0;
@@ -169,7 +174,7 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
                                                         ESP_BLE_AD_TYPE_NAME_CMPL, &adv_name_len);
                     if (adv_name != NULL) {
                         if (strncmp((char *)adv_name, TARGET_DEVICE_NAME, adv_name_len) == 0) {
-                            ESP_LOGI(TAG, "Found target keypad via name: %s. Initiating initial pairing...", TARGET_DEVICE_NAME);
+                            ESP_LOGI(TAG, "Found target keypad via name: %s.", TARGET_DEVICE_NAME);
                             memcpy(target_bda, scan_result->scan_rst.bda, ESP_BD_ADDR_LEN);
                             target_addr_type = scan_result->scan_rst.ble_addr_type;
                             esp_ble_gap_stop_scanning();
@@ -251,10 +256,10 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
                 .scan_type = BLE_SCAN_TYPE_ACTIVE,
                 .own_addr_type = BLE_ADDR_TYPE_RANDOM,
                 .scan_filter_policy = BLE_SCAN_FILTER_ALLOW_ALL, 
-                .scan_duplicate = BLE_SCAN_DUPLICATE_ENABLE, // Strips out repeated background packets
-                // HARDWARE DUTY CYCLE FIX: Relax timings to dramatically save memory/CPU
-                .scan_interval = 0x0800, // Look for packets once every 1.28 seconds (1280ms)
-                .scan_window = 0x0020    // Listen for only 20ms out of that 1.28s window
+                .scan_duplicate = BLE_SCAN_DUPLICATE_ENABLE, 
+                // CONTROLLER TUNING FIX: Balanced parameters to resolve 0x3E collisions
+                .scan_interval = 0x0200, // Look for packets every 320ms
+                .scan_window = 0x0050    // Listen for 80ms windows out of that cycle
             });
             break;
 
@@ -288,7 +293,9 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
             is_connected = false;
             paired_device_found = false;
             ESP_LOGW(TAG, "Keypad link severed. Restarting continuous hardware-filtered background scan...");
-            // FIX: Pass 0 to keep the background listening window permanently active
+            
+            // FIXED: Removed the redundant esp_ble_gap_stop_scanning() call to eliminate the 0x6 warning
+            vTaskDelay(pdMS_TO_TICKS(100)); // Short cooling delay to let the radio settle
             esp_ble_gap_start_scanning(0); 
             break;
 
@@ -449,23 +456,22 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
             break;
 
         case ESP_GATTC_NOTIFY_EVT: {
-            ESP_LOGD(TAG, "Incoming data stream packet length: %d", param->notify.value_len);
             if (param->notify.value_len > 0) {
                 uint8_t *report = param->notify.value;
                 
-                // Print the raw hex buffer array to ensure we capture any custom vendor offsets
-                printf("RAW HID PACKET: ");
+                // Debug log to print raw bytes coming from either handle 0x1E or 0x25
+                printf("RAW HID PACKET (Handle 0x%02X): ", param->notify.handle);
                 for(int r = 0; r < param->notify.value_len; r++) {
                     printf("0x%02X ", report[r]);
                 }
                 printf("\n");
 
-                // Check EVERY byte index (0 to length) to intercept alternative numeric keypad formatting
+                // Sweep all array offsets to handle custom alignment from the keypad's microchip
                 for (int i = 0; i < param->notify.value_len; i++) {
                     if (report[i] != 0) {
                         const char* key = decode_keypad_code(report[i]);
                         if (key != NULL) {
-                            ESP_LOGW("KEYPRESS", "Decoded Value: [ %s ] at Index %d", key, i);
+                            ESP_LOGW("KEYPRESS", "Decoded: [ %s ] (Scancode: 0x%02X at Index %d)", key, report[i], i);
                         }
                     }
                 }
