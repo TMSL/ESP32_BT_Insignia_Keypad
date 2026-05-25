@@ -33,7 +33,6 @@ static uint8_t target_addr_type = BLE_ADDR_TYPE_RANDOM; // Tracks the remote key
 static uint16_t hid_start_handle = 0x0000;
 static uint16_t hid_end_handle = 0x0000;
 static bool paired_device_found = false;
-static int handshake_reads_completed = 0;
 
 // Basic HID Keyboard Scancode Map for Numeric Keypad
 static const char* decode_keypad_code(uint8_t code) {
@@ -183,24 +182,16 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
 
         case ESP_GAP_BLE_SCAN_STOP_COMPLETE_EVT:
             if (param->scan_stop_cmpl.status == ESP_BT_STATUS_SUCCESS) {
-                // Check if we manually stopped the scan to connect to a found device
-                if (paired_device_found || (g_gattc_if != ESP_GATT_IF_NONE && !is_connected && target_bda[0] != 0)) {
+                // FIXED: Stripped out the invalid array pointer comparison
+                if (paired_device_found || (g_gattc_if != ESP_GATT_IF_NONE && !is_connected)) {
                     ESP_LOGI(TAG, "Scan stopped intentionally for connection setup. Opening GATT link...");
                     esp_ble_gattc_open(g_gattc_if, target_bda, target_addr_type, true);
                 } 
-                // Otherwise, the 10-second duty-cycle scan window timed out naturally
-                else if (!is_connected) {
-                    ESP_LOGI(TAG, "Duty-cycle scan timed out. Keypad is asleep. Resting radio for 10 seconds...");
-                    vTaskDelay(pdMS_TO_TICKS(10000)); 
-                    
-                    ESP_LOGI(TAG, "Waking up radio to check for keypad wakeup signals...");
-                    esp_ble_gap_start_scanning(10); // Run another brief 10-second check
-                }
             } else {
                 ESP_LOGE(TAG, "Failed to stop BLE scanning engine, status = %d", param->scan_stop_cmpl.status);
             }
             break;
-        
+
         case ESP_GAP_BLE_AUTH_CMPL_EVT:
             if (param->ble_security.auth_cmpl.success) {
                 ESP_LOGI(TAG, "Bonding / Pair Success with Keypad! Instantly target-searching HID service...");
@@ -260,10 +251,10 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
                 .scan_type = BLE_SCAN_TYPE_ACTIVE,
                 .own_addr_type = BLE_ADDR_TYPE_RANDOM,
                 .scan_filter_policy = BLE_SCAN_FILTER_ALLOW_ALL, 
-                // FIXED: Using corrected structural member name and enum token name
-                .scan_duplicate = BLE_SCAN_DUPLICATE_ENABLE, 
-                .scan_interval = 0x0400, 
-                .scan_window = 0x0040        
+                .scan_duplicate = BLE_SCAN_DUPLICATE_ENABLE, // Strips out repeated background packets
+                // HARDWARE DUTY CYCLE FIX: Relax timings to dramatically save memory/CPU
+                .scan_interval = 0x0800, // Look for packets once every 1.28 seconds (1280ms)
+                .scan_window = 0x0020    // Listen for only 20ms out of that 1.28s window
             });
             break;
 
@@ -296,9 +287,9 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
         case ESP_GATTC_DISCONNECT_EVT:
             is_connected = false;
             paired_device_found = false;
-            handshake_reads_completed = 0; // NEW: Reset counter on disconnect
-            ESP_LOGW(TAG, "Keypad link severed (Inactivity Sleep Mode active). Entering duty-cycle monitoring...");
-            esp_ble_gap_start_scanning(10); 
+            ESP_LOGW(TAG, "Keypad link severed. Restarting continuous hardware-filtered background scan...");
+            // FIX: Pass 0 to keep the background listening window permanently active
+            esp_ble_gap_start_scanning(0); 
             break;
 
         case ESP_GATTC_SEARCH_RES_EVT: {
