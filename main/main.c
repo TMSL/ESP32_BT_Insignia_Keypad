@@ -24,11 +24,15 @@
 #define ESP_GATT_UUID_HID_PROTO_MODE       0x2A4E
 #define ESP_GATT_UUID_HID_INFORMATION      0x2A4A
 #define ESP_GATT_UUID_HID_REPORT_MAP       0x2A4B
+#define ESP_GATT_UUID_HID_REPORT_OUT       0x2A4D // Some keypads use the same UUID for both IN and OUT reports, so we will handle this dynamically
 
+// State Management Globals
 static esp_gatt_if_t g_gattc_if = ESP_GATT_IF_NONE;
 static uint16_t g_conn_id = 0;
 static esp_bd_addr_t target_bda;
 static bool is_connected = false;
+
+// Dynamic Connection Parameter Trackers
 static uint8_t target_addr_type = BLE_ADDR_TYPE_RANDOM; // Tracks the remote keypads true address type
 static uint16_t hid_start_handle = 0x0000;
 static uint16_t hid_end_handle = 0x0000;
@@ -335,7 +339,6 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
                                                 char_buffer, &char_count, 0);
             
             if (status == ESP_GATT_OK) {
-                // FIX 1: Subscribe to ALL notify-capable characteristics to capture alternative layout instances
                 for (int i = 0; i < char_count; i++) {
                     if (char_buffer[i].uuid.uuid.uuid16 == ESP_GATT_UUID_HID_REPORT && 
                         (char_buffer[i].properties & ESP_GATT_CHAR_PROP_BIT_NOTIFY)) {
@@ -446,11 +449,11 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
             if (param->read.status == ESP_GATT_OK) {
                 ESP_LOGI(TAG, "CCCD Verification Descriptor read complete for Handle 0x%x.", param->read.handle);
                 
-                // CRITICAL LAYOUT FIX: Target the primary descriptor verification token handle directly
                 if (param->read.handle == 0x001f) {
                     ESP_LOGW(TAG, "==================================================");
                     ESP_LOGW(TAG, "Keypad successfully initialized and listening for presses!");
                     ESP_LOGW(TAG, "==================================================");
+                    // Delayed sync stripped out cleanly from here
                 }
             }
             break;
@@ -459,14 +462,12 @@ static void gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_
             if (param->notify.value_len > 0) {
                 uint8_t *report = param->notify.value;
                 
-                // Debug log to print raw bytes coming from either handle 0x1E or 0x25
                 printf("RAW HID PACKET (Handle 0x%02X): ", param->notify.handle);
                 for(int r = 0; r < param->notify.value_len; r++) {
                     printf("0x%02X ", report[r]);
                 }
                 printf("\n");
 
-                // Sweep all array offsets to handle custom alignment from the keypad's microchip
                 for (int i = 0; i < param->notify.value_len; i++) {
                     if (report[i] != 0) {
                         const char* key = decode_keypad_code(report[i]);
